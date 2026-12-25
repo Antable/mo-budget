@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from "react";
+import { createPortal } from "react-dom";
 
 const uid = () => Math.random().toString(36).slice(2, 9);
 const fmt = (n) => Number(n || 0).toLocaleString("ar-EG");
@@ -370,11 +371,17 @@ function TxtInput({value,onChange,placeholder="",style={}}) {
     style={{background:"rgba(255,255,255,0.07)",border:"1px solid rgba(255,255,255,0.13)",borderRadius:8,color:"#fff",fontSize:13,padding:"5px 8px",width:"100%",fontFamily:"inherit",direction:"rtl",...style}}/>;
 }
 
+// The light theme's CSS filter makes position:fixed follow the page, not the screen, so pop-ups are drawn on <body>.
+function OnScreen({children}) {
+  const light=localStorage.getItem("mo_budget_theme")==="light";
+  return createPortal(<div style={{direction:"rtl",fontFamily:"'Cairo','Segoe UI',sans-serif",color:"#fff"}}>{children(light?"invert(1) hue-rotate(180deg)":"none")}</div>,document.body);
+}
+
 // ── Confirm Dialog ────────────────────────────────────────────────────────────
 function ConfirmDialog({message, onConfirm, onCancel}) {
-  return (
+  return <OnScreen>{filter=>(
     <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.7)",zIndex:1000,display:"flex",alignItems:"center",justifyContent:"center",padding:20}}>
-      <div style={{background:"#1a1a2e",border:"1px solid rgba(255,255,255,0.15)",borderRadius:16,padding:24,maxWidth:320,width:"100%",textAlign:"center"}}>
+      <div role="dialog" aria-modal="true" style={{filter,background:"#1a1a2e",border:"1px solid rgba(255,255,255,0.15)",borderRadius:16,padding:24,maxWidth:320,width:"100%",textAlign:"center"}}>
         <div style={{fontSize:32,marginBottom:12}}>⚠️</div>
         <div style={{fontSize:15,marginBottom:20,color:"#fff",lineHeight:1.5}}>{message}</div>
         <div style={{display:"flex",gap:10}}>
@@ -383,7 +390,7 @@ function ConfirmDialog({message, onConfirm, onCancel}) {
         </div>
       </div>
     </div>
-  );
+  )}</OnScreen>;
 }
 
 // ── CheckBoxRow ───────────────────────────────────────────────────────────────
@@ -946,7 +953,7 @@ function PageWrapper({children,theme,toggleTheme,toast}) {
       <div style={{maxWidth:500,margin:"0 auto",padding:"20px 14px 100px",position:"relative",zIndex:1}}>
         {children}
       </div>
-      {toast&&<div style={{position:"fixed",bottom:80,left:"50%",transform:"translateX(-50%)",background:"rgba(20,20,35,0.97)",border:"1px solid rgba(255,255,255,0.12)",borderRadius:12,padding:"10px 22px",fontSize:13,color:"#fff",boxShadow:"0 8px 32px rgba(0,0,0,0.5)",zIndex:200,whiteSpace:"nowrap"}}>{toast}</div>}
+      {toast&&<OnScreen>{filter=><div style={{filter,position:"fixed",bottom:80,left:"50%",transform:"translateX(-50%)",background:"rgba(20,20,35,0.97)",border:"1px solid rgba(255,255,255,0.12)",borderRadius:12,padding:"10px 22px",fontSize:13,color:"#fff",boxShadow:"0 8px 32px rgba(0,0,0,0.5)",zIndex:200,whiteSpace:"nowrap"}}>{toast}</div>}</OnScreen>}
       <style>{`@import url('https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap');*{box-sizing:border-box;}input:focus{outline:1px solid rgba(108,92,231,0.4);}input[type=number]::-webkit-inner-spin-button{opacity:0.3;}`}</style>
     </div>
     </div>
