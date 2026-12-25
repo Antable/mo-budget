@@ -51,10 +51,14 @@ function groupExpected(g) { return g.items.reduce((s,it)=>s+itemExpected(it),0);
 function groupActual(g) { return g.items.reduce((s,it)=>s+itemActual(it),0); }
 
 // ── Cloud sync ────────────────────────────────────────────────────────────────
-// A 6-digit PIN connects a new device; the script then hands it a long random secret and the encryption key.
+// Data is encrypted on this device before upload. The key is made here, never sent, and never in this code;
+// the recovery file is the only copy outside this browser.
 const SYNC_URL = "https://script.google.com/macros/s/AKfycbzO2xuNmXZnKPyHE0ynH7wP7X3MaUSHtcGhwoGHH37m4uRn6r2kK8CFnzJCH8mq07BtNw/exec";
 const SYNC_CFG_KEY = "mo_budget_sync_cfg";
 const SYNC_META_KEY = "mo_budget_sync_meta";
+const KEY_SAVED = "mo_budget_key_saved";
+const KEY_PENDING = "mo_budget_key_pending";
+const keySaved = () => localStorage.getItem(KEY_SAVED) === "1";
 const isSyncKey = (k) => k === TEMPLATE_KEY || k === DEBTS_KEY || /^mo_budget_v3_\d+_\d+$/.test(k);
 const readJSON = (k, fb) => { try { return JSON.parse(localStorage.getItem(k)) ?? fb; } catch { return fb; } };
 const getCfg = () => readJSON(SYNC_CFG_KEY, null);
@@ -93,10 +97,7 @@ async function api(cfg, action, extra = {}) {
 }
 async function call(cfg, action, extra) {
   const j = await api(cfg, action, extra);
-  if (!j.ok) throw new Error(j.error === "auth" ? "الجهاز ده محتاج يتوصل من جديد"
-    : j.error === "pin" ? `الـ PIN غلط — فاضل ${fmt(j.left)} محاولات`
-    : j.error === "locked" ? `محاولات غلط كتير — جرّب بعد ${fmt(j.minutes)} دقيقة`
-    : j.error === "exists" ? "فيه PIN متسجل قبل كده — اعمل refresh واكتبه" : j.error);
+  if (!j.ok) throw new Error(j.error === "auth" ? "المفتاح ده مش مقبول — افتح ملف الاسترجاع الصح" : j.error);
   return j;
 }
 
@@ -167,13 +168,34 @@ async function doSync() {
   }
 }
 
-async function connectSync(pin, create) {
-  let cfg;
-  if (create) { cfg = { auth: randB64(), key: randB64() }; await call(cfg, "create", { pin, key: cfg.key }); }
-  else { const j = await call(null, "login", { pin }); cfg = { auth: j.auth, key: j.key }; }
-  localStorage.setItem(SYNC_CFG_KEY, JSON.stringify(cfg));
+async function createKey() {
+  // Kept until the script confirms it: if the connection drops half way, the next try uses the same key.
+  const cfg = readJSON(KEY_PENDING, null) || { auth: randB64(), key: randB64() };
+  localStorage.setItem(KEY_PENDING, JSON.stringify(cfg));
+  const j = await api(cfg, "create");
+  if (!j.ok) {
+    const mine = j.error === "exists" && (await api(cfg, "getAll")).ok;
+    if (!mine) { localStorage.removeItem(KEY_PENDING); throw new Error(j.error === "exists" ? "فيه مفتاح متسجل قبل كده — اعمل refresh" : j.error); }
+  }
+  localStorage.removeItem(KEY_SAVED); localStorage.setItem(SYNC_CFG_KEY, JSON.stringify(cfg)); localStorage.removeItem(KEY_PENDING);
+}
+async function openKeyFile(file) {
+  let k;
+  try { k = JSON.parse(await file.text()); } catch { throw new Error("ده مش ملف الاسترجاع"); }
+  if (k?.groups) throw new Error("ده ملف شهر متصدّر، مش ملف الاسترجاع");
+  if (k?.app !== "mo-budget-key" || !k.auth || !k.key) throw new Error("ده مش ملف الاسترجاع");
+  const cfg = { auth: k.auth, key: k.key };
+  const { rows } = await call(cfg, "getAll");
+  if (rows[0]) await decrypt(cfg, rows[0].blob).catch(() => { throw new Error("الملف ده مش بيفتح الداتا"); });
+  localStorage.setItem(SYNC_CFG_KEY, JSON.stringify(cfg)); localStorage.setItem(KEY_SAVED, "1");
   await syncNow();
 }
+const keyFile = () => new File([JSON.stringify({ app: "mo-budget-key", note: "ملف استرجاع ميزانية Mo. اللي معاه الملف ده يقدر يقرا بياناتك.", ...getCfg() }, null, 2)], "mo-budget-recovery.txt", { type: "text/plain" });
+function downloadKey() {
+  const url = URL.createObjectURL(keyFile()), a = document.createElement("a");
+  a.href = url; a.download = "mo-budget-recovery.txt"; a.click(); setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+const canShareKey = () => { try { return !!navigator.canShare?.({ files: [keyFile()] }); } catch { return false; } };
 
 async function resolveConflict(c, useLocal) {
   const cfg = getCfg();
@@ -205,47 +227,50 @@ const cardStyle = { background: "rgba(255,255,255,0.05)", border: "1px solid rgb
 const bigBtn = { width: "100%", padding: "11px", borderRadius: 10, background: "rgba(108,92,231,0.35)", border: "1px solid rgba(108,92,231,0.6)", color: "#fff", cursor: "pointer", fontFamily: "inherit", fontSize: 14, fontWeight: 700 };
 const smallBtn = { background: "rgba(255,255,255,0.08)", border: "1px solid rgba(255,255,255,0.15)", borderRadius: 10, color: "#fff", cursor: "pointer", padding: "6px 12px", fontSize: 13, fontFamily: "inherit" };
 
-const toDigits = (v) => v.replace(/[٠-٩]/g, d => "٠١٢٣٤٥٦٧٨٩".indexOf(d)).replace(/\D/g, "").slice(0, 6);
-function PinInput({ label, value, onChange }) {
-  return <input type="password" inputMode="numeric" autoComplete="off" maxLength={6} aria-label={label} placeholder={label} value={value} onChange={e => onChange(toDigits(e.target.value))}
-    style={{ width: "100%", padding: "12px", borderRadius: 10, background: "rgba(255,255,255,0.07)", border: "1px solid rgba(255,255,255,0.2)", color: "#fff", fontSize: 20, textAlign: "center", marginBottom: 10, fontFamily: "inherit" }} />;
+const noteStyle = { fontSize: 13, color: "rgba(255,255,255,0.65)", lineHeight: 1.8, marginBottom: 12 };
+function KeyButtons() {
+  return <>
+    <button type="button" onClick={downloadKey} style={bigBtn}>نزّل ملف الاسترجاع</button>
+    {canShareKey() && <button type="button" onClick={() => navigator.share({ files: [keyFile()] }).catch(() => {})} style={{ ...bigBtn, marginTop: 8 }}>احفظه في مكان تاني</button>}
+  </>;
 }
 
-// change = a connected device picks a new PIN; otherwise first setup or login.
-function ConnectForm({ onDone, change }) {
-  const [ready, setReady] = useState(change ? false : null);
-  const [pin, setPin] = useState(""), [pin2, setPin2] = useState("");
+// First run: make the key and save the file. Wiped browser or new device: open the file.
+function KeyGate({ onDone }) {
+  const [step, setStep] = useState(getCfg() ? "save" : "check");
   const [err, setErr] = useState(""), [busy, setBusy] = useState(false);
-  function check() { setErr(""); api(null, "status").then(j => { if (!j.ok) throw 0; setReady(j.ready); }).catch(() => setErr("مش قادر أوصل لـ Google. اتأكد من الإنترنت.")); }
-  useEffect(() => { if (!change) check(); }, []);
-  async function submit(e) {
-    e.preventDefault();
-    if (!ready && pin !== pin2) return setErr("الرقمين مش زي بعض");
-    setBusy(true); setErr("");
-    try { if (change) await call(getCfg(), "changePin", { pin }); else await connectSync(pin, !ready); onDone(); }
-    catch (x) { setErr(String(x.message || x)); setPin(""); setPin2(""); setBusy(false); }
-  }
-  const off = busy || pin.length < 6 || (!ready && pin2.length < 6);
+  const pick = useRef();
+  function check() { setErr(""); setStep("check"); api(null, "status").then(j => { if (!j.ok) throw 0; setStep(j.ready && !localStorage.getItem(KEY_PENDING) ? "open" : "new"); }).catch(() => setErr("مش قادر أوصل لـ Google. اتأكد من الإنترنت.")); }
+  useEffect(() => { if (step === "check") check(); }, []);
+  async function run(f) { setBusy(true); setErr(""); try { await f(); } catch (x) { setErr(x instanceof TypeError ? "مش قادر أوصل لـ Google. جرّب تاني." : String(x.message || x)); } setBusy(false); }
+  const title = { check: "ثواني...", new: "☁️ شغّل الحفظ على Google", save: "🔑 احفظ ملف الاسترجاع", open: "🔑 الداتا مش على الجهاز ده" }[step];
   return (
-    <form onSubmit={submit} style={cardStyle}>
-      <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 8 }}>{change ? "غيّر الـ PIN" : ready === false ? "☁️ اختار PIN من 6 أرقام" : "☁️ اكتب الـ PIN عشان بياناتك ترجع"}</div>
-      <div style={{ fontSize: 12, color: "rgba(255,255,255,0.55)", lineHeight: 1.8, marginBottom: 12 }}>{change ? "الأجهزة المتوصلة هتفضل شغالة." : ready === false ? "هتكتبه مرة واحدة على كل جهاز." : "بياناتك محفوظة على Google."}</div>
-      {ready !== null && <>
-        <PinInput label="PIN" value={pin} onChange={setPin} />
-        {!ready && <PinInput label="الـ PIN تاني" value={pin2} onChange={setPin2} />}
-        <button disabled={off} style={{ ...bigBtn, opacity: off ? 0.5 : 1 }}>{busy ? "ثواني..." : change ? "احفظ الـ PIN" : ready ? "رجّع بياناتي" : "ابدأ الحفظ"}</button>
+    <div style={cardStyle}>
+      <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 8 }}>{title}</div>
+      {step === "new" && <>
+        <div style={noteStyle}>الشهور هتتقفل بمفتاح على جهازك وبعدها تتحفظ على Google. هينزل لك ملف استرجاع، ده اللي بيرجّع الداتا لو المتصفح اتمسح.</div>
+        <button disabled={busy} onClick={() => run(async () => { await createKey(); setStep("save"); downloadKey(); syncNow(); })} style={{ ...bigBtn, opacity: busy ? 0.5 : 1 }}>{busy ? "ثواني..." : "ابدأ"}</button>
       </>}
-      {ready === null && !err && <div style={{ fontSize: 13 }}>ثواني...</div>}
+      {step === "save" && <>
+        <div style={noteStyle}>احفظه في مكانين برّه المتصفح، زي الموبايل وفلاشة. لو المتصفح اتمسح والملف ضاع، الداتا مش هترجع. اللي معاه الملف يقدر يقرا بياناتك.</div>
+        <KeyButtons />
+        <button onClick={() => { localStorage.setItem(KEY_SAVED, "1"); onDone(); }} style={{ ...bigBtn, marginTop: 8, background: "rgba(78,205,196,0.2)", border: "1px solid rgba(78,205,196,0.5)" }}>حفظته، افتح الميزانية</button>
+      </>}
+      {step === "open" && <>
+        <div style={noteStyle}>لو كنت بتستخدم الميزانية قبل كده، افتح ملف الاسترجاع (mo-budget-recovery.txt) والشهور اللي على Google هترجع.</div>
+        <input ref={pick} type="file" aria-label="ملف الاسترجاع" style={{ display: "none" }} onChange={e => { const f = e.target.files[0]; e.target.value = ""; if (f) run(async () => { await openKeyFile(f); onDone(); }); }} />
+        <button disabled={busy} onClick={() => pick.current.click()} style={{ ...bigBtn, opacity: busy ? 0.5 : 1 }}>{busy ? "بيرجّع الشهور..." : "افتح ملف الاسترجاع"}</button>
+      </>}
       {err && <div role="alert" style={{ color: "#FF6B6B", fontSize: 13, marginTop: 10 }}>{err}</div>}
-      {ready === null && err && <button type="button" onClick={check} style={{ ...bigBtn, marginTop: 10 }}>جرّب تاني</button>}
-    </form>
+      {step === "check" && err && <button onClick={check} style={{ ...bigBtn, marginTop: 10 }}>جرّب تاني</button>}
+    </div>
   );
 }
 
-function SyncPage({ onClose, showToast }) {
+function SyncPage({ onClose, showToast, onExport, onImport }) {
   const s = useSync();
-  const [list, setList] = useState(null), [pinOpen, setPinOpen] = useState(false), [err, setErr] = useState(""), [ask, setAsk] = useState(null);
-  const connected = !!getCfg();
+  const [list, setList] = useState(null), [err, setErr] = useState(""), [ask, setAsk] = useState(null);
+  const connected = !!getCfg() && keySaved(), pick = useRef();
   async function load() { setErr(""); try { setList((await call(getCfg(), "backups")).list.filter(b => isSyncKey(b.key)).reverse()); } catch (e) { setErr(String(e.message || e)); } }
   async function restore(b) {
     setAsk(null);
@@ -261,7 +286,7 @@ function SyncPage({ onClose, showToast }) {
         <button onClick={onClose} style={smallBtn}>← رجوع</button>
         <div style={{ flex: 1, fontSize: 15, fontWeight: 700 }}>☁️ الحفظ على Google</div>
       </div>
-      {!connected ? <ConnectForm onDone={() => showToast("✅ الحفظ شغال")} /> : <>
+      {!connected ? <KeyGate onDone={() => showToast("✅ الحفظ شغال")} /> : <>
         <div style={cardStyle}>
           <SyncLine />
           <button onClick={() => syncNow()} disabled={s.state === "saving"} style={{ ...bigBtn, marginTop: 12 }}>احفظ دلوقتي</button>
@@ -276,9 +301,21 @@ function SyncPage({ onClose, showToast }) {
           </div>)}
           {err && <div role="alert" style={{ color: "#FF6B6B", fontSize: 13, marginTop: 8 }}>{err}</div>}
         </div>
-        {pinOpen ? <ConnectForm change onDone={() => { setPinOpen(false); showToast("✅ الـ PIN اتغيّر"); }} />
-          : <button onClick={() => setPinOpen(true)} style={{ ...smallBtn, display: "block", margin: "0 auto" }}>غيّر الـ PIN</button>}
+        <div style={cardStyle}>
+          <div style={{ fontWeight: 700, marginBottom: 6 }}>🔑 ملف الاسترجاع</div>
+          <div style={noteStyle}>بيرجّع الداتا لو المتصفح اتمسح، وبيفتحها على جهاز تاني.</div>
+          <KeyButtons />
+        </div>
       </>}
+      <div style={cardStyle}>
+        <div style={{ fontWeight: 700, marginBottom: 6 }}>نسخة يدوية من الشهر المفتوح</div>
+        <div style={noteStyle}>مش محتاجها في العادي. الملف ده مش مشفّر.</div>
+        <div style={{ display: "flex", gap: 8 }}>
+          <button onClick={onExport} style={{ ...smallBtn, flex: 1 }}>📤 تصدير</button>
+          <button onClick={() => pick.current.click()} style={{ ...smallBtn, flex: 1 }}>📥 استيراد</button>
+          <input ref={pick} type="file" accept=".json" aria-label="استيراد شهر" onChange={onImport} style={{ display: "none" }} />
+        </div>
+      </div>
     </div>
   );
 }
@@ -766,9 +803,9 @@ export default function App() {
     return()=>{document.removeEventListener("visibilitychange",wake);window.removeEventListener("online",wake);window.removeEventListener("storage",other);};
   },[]);
   // No key on this browser = first run, or the browser wiped its data. Never show a default month silently.
-  if(SYNC_URL&&!getCfg()&&!skipped) return <PageWrapper theme={localStorage.getItem("mo_budget_theme")||"dark"}>
+  if(SYNC_URL&&!(getCfg()&&keySaved())&&!skipped) return <PageWrapper theme={localStorage.getItem("mo_budget_theme")||"dark"}>
     <h1 style={{textAlign:"center",fontSize:22,margin:"30px 0 20px"}}>ميزانية Mo</h1>
-    <ConnectForm onDone={()=>refresh(x=>x+1)}/>
+    <KeyGate onDone={()=>refresh(x=>x+1)}/>
     <button onClick={()=>setSkipped(true)} style={{...smallBtn,display:"block",margin:"0 auto"}}>كمّل من غير حفظ على Google</button>
   </PageWrapper>;
   return <><MoBudget/><ConflictDialog/></>;
@@ -784,7 +821,6 @@ function MoBudget() {
   const [toast,setToast]=useState(null);
   const [confirm,setConfirm]=useState(null);
   const [theme,setTheme]=useState(()=>localStorage.getItem("mo_budget_theme")||"dark");
-  const importRef=useRef();
 
   // Only real edits are saved: a generated default month is never written or uploaded by itself.
   const savedRef=useRef(data);
@@ -829,13 +865,13 @@ function MoBudget() {
   function importData(e){
     const file=e.target.files[0];if(!file)return;
     const r=new FileReader();
-    r.onload=ev=>{try{const p=JSON.parse(ev.target.result);if(!p.groups||!p.workDays)throw 0;show(p);setYear(p.year);setMonth(p.month);saveStore(p,true);showToast("📥 اتحملت ✅");}catch{showToast("❌ file غلط");}};
+    r.onload=ev=>{try{const p=JSON.parse(ev.target.result);if(!p.groups||!p.workDays)throw 0;show(p);setYear(p.year);setMonth(p.month);saveStore(p,true);setPage("main");showToast("📥 اتحملت ✅");}catch{showToast("❌ file غلط");}};
     r.readAsText(file);e.target.value="";
   }
 
   if(page==="analytics") return <PageWrapper theme={theme} toggleTheme={toggleTheme} toast={toast}><AnalyticsPage onClose={()=>setPage("main")}/></PageWrapper>;
   if(page==="template") return <PageWrapper theme={theme} toggleTheme={toggleTheme} toast={toast}><TemplatePage onClose={()=>setPage("main")} showToast={showToast}/></PageWrapper>;
-  if(page==="sync") return <PageWrapper theme={theme} toggleTheme={toggleTheme} toast={toast}><SyncPage onClose={()=>setPage("main")} showToast={showToast}/></PageWrapper>;
+  if(page==="sync") return <PageWrapper theme={theme} toggleTheme={toggleTheme} toast={toast}><SyncPage onClose={()=>setPage("main")} showToast={showToast} onExport={exportData} onImport={importData}/></PageWrapper>;
   if(page==="debts") return <PageWrapper theme={theme} toggleTheme={toggleTheme} toast={toast}><DebtsPage key={rev} onClose={()=>setPage("main")}/></PageWrapper>;
 
   return (
@@ -878,13 +914,6 @@ function MoBudget() {
       <Summary data={data}/>
 
       {data.mode==="budget"&&<BudgetModePanel data={data} onTotalChange={v=>setData(d=>({...d,totalBudget:v}))}/>}
-
-      {/* Export/Import */}
-      <div style={{display:"flex",gap:8,marginBottom:12}}>
-        <button onClick={exportData} style={{flex:1,padding:"10px 0",borderRadius:12,fontSize:13,cursor:"pointer",background:"rgba(78,205,196,0.1)",border:"1px solid rgba(78,205,196,0.25)",color:"rgba(78,205,196,0.9)",fontFamily:"inherit",fontWeight:600}}>📤 تصدير</button>
-        <button onClick={()=>importRef.current.click()} style={{flex:1,padding:"10px 0",borderRadius:12,fontSize:13,cursor:"pointer",background:"rgba(162,155,254,0.1)",border:"1px solid rgba(162,155,254,0.25)",color:"rgba(162,155,254,0.9)",fontFamily:"inherit",fontWeight:600}}>📥 استيراد</button>
-        <input ref={importRef} type="file" accept=".json" onChange={importData} style={{display:"none"}}/>
-      </div>
 
       {/* Tabs */}
       <div style={{display:"flex",gap:8,marginBottom:14}}>
