@@ -51,7 +51,7 @@ function groupExpected(g) { return g.items.reduce((s,it)=>s+itemExpected(it),0);
 function groupActual(g) { return g.items.reduce((s,it)=>s+itemActual(it),0); }
 
 // ── Cloud sync ────────────────────────────────────────────────────────────────
-// Data is encrypted here (AES-GCM, key derived from the passphrase) before it is sent.
+// A 6-digit PIN connects a new device; the script then hands it a long random secret and the encryption key.
 const SYNC_URL = "https://script.google.com/macros/s/AKfycbzO2xuNmXZnKPyHE0ynH7wP7X3MaUSHtcGhwoGHH37m4uRn6r2kK8CFnzJCH8mq07BtNw/exec";
 const SYNC_CFG_KEY = "mo_budget_sync_cfg";
 const SYNC_META_KEY = "mo_budget_sync_meta";
@@ -76,11 +76,7 @@ function persistLocal(key, value, backup = false) {
 
 const b64 = (buf) => { const u = new Uint8Array(buf); let s = ""; for (let i = 0; i < u.length; i += 8192) s += String.fromCharCode(...u.subarray(i, i + 8192)); return btoa(s); };
 const unb64 = (s) => Uint8Array.from(atob(s), c => c.charCodeAt(0));
-async function deriveCfg(pass) {
-  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pass.normalize("NFC")), "PBKDF2", false, ["deriveBits"]);
-  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: new TextEncoder().encode("mo-budget-sync-v1"), iterations: 600000 }, base, 512);
-  return { key: b64(bits.slice(0, 32)), auth: b64(bits.slice(32)) };
-}
+const randB64 = () => b64(crypto.getRandomValues(new Uint8Array(32)));
 const aesKey = (cfg) => crypto.subtle.importKey("raw", unb64(cfg.key), "AES-GCM", false, ["encrypt", "decrypt"]);
 async function encrypt(cfg, text) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -97,7 +93,10 @@ async function api(cfg, action, extra = {}) {
 }
 async function call(cfg, action, extra) {
   const j = await api(cfg, action, extra);
-  if (!j.ok) throw new Error(j.error === "auth" ? "كلمة السر مش مطابقة" : j.error);
+  if (!j.ok) throw new Error(j.error === "auth" ? "الجهاز ده محتاج يتوصل من جديد"
+    : j.error === "pin" ? `الـ PIN غلط — فاضل ${fmt(j.left)} محاولات`
+    : j.error === "locked" ? `محاولات غلط كتير — جرّب بعد ${fmt(j.minutes)} دقيقة`
+    : j.error === "exists" ? "فيه PIN متسجل قبل كده — اعمل refresh واكتبه" : j.error);
   return j;
 }
 
@@ -168,9 +167,10 @@ async function doSync() {
   }
 }
 
-async function connectSync(pass, create) {
-  const cfg = await deriveCfg(pass);
-  await call(cfg, create ? "create" : "getAll");
+async function connectSync(pin, create) {
+  let cfg;
+  if (create) { cfg = { auth: randB64(), key: randB64() }; await call(cfg, "create", { pin, key: cfg.key }); }
+  else { const j = await call(null, "login", { pin }); cfg = { auth: j.auth, key: j.key }; }
   localStorage.setItem(SYNC_CFG_KEY, JSON.stringify(cfg));
   await syncNow();
 }
@@ -205,28 +205,35 @@ const cardStyle = { background: "rgba(255,255,255,0.05)", border: "1px solid rgb
 const bigBtn = { width: "100%", padding: "11px", borderRadius: 10, background: "rgba(108,92,231,0.35)", border: "1px solid rgba(108,92,231,0.6)", color: "#fff", cursor: "pointer", fontFamily: "inherit", fontSize: 14, fontWeight: 700 };
 const smallBtn = { background: "rgba(255,255,255,0.08)", border: "1px solid rgba(255,255,255,0.15)", borderRadius: 10, color: "#fff", cursor: "pointer", padding: "6px 12px", fontSize: 13, fontFamily: "inherit" };
 
-function ConnectForm({ onDone }) {
-  const [ready, setReady] = useState(null);
-  const [pass, setPass] = useState(""), [pass2, setPass2] = useState("");
+const toDigits = (v) => v.replace(/[٠-٩]/g, d => "٠١٢٣٤٥٦٧٨٩".indexOf(d)).replace(/\D/g, "").slice(0, 6);
+function PinInput({ label, value, onChange }) {
+  return <input type="password" inputMode="numeric" autoComplete="off" maxLength={6} aria-label={label} placeholder={label} value={value} onChange={e => onChange(toDigits(e.target.value))}
+    style={{ width: "100%", padding: "12px", borderRadius: 10, background: "rgba(255,255,255,0.07)", border: "1px solid rgba(255,255,255,0.2)", color: "#fff", fontSize: 20, textAlign: "center", marginBottom: 10, fontFamily: "inherit" }} />;
+}
+
+// change = a connected device picks a new PIN; otherwise first setup or login.
+function ConnectForm({ onDone, change }) {
+  const [ready, setReady] = useState(change ? false : null);
+  const [pin, setPin] = useState(""), [pin2, setPin2] = useState("");
   const [err, setErr] = useState(""), [busy, setBusy] = useState(false);
   function check() { setErr(""); api(null, "status").then(j => { if (!j.ok) throw 0; setReady(j.ready); }).catch(() => setErr("مش قادر أوصل لـ Google. اتأكد من الإنترنت.")); }
-  useEffect(check, []);
+  useEffect(() => { if (!change) check(); }, []);
   async function submit(e) {
     e.preventDefault();
-    if (!ready && pass.length < 12) return setErr("خليها 12 حرف على الأقل");
-    if (!ready && pass !== pass2) return setErr("الكلمتين مش زي بعض");
+    if (!ready && pin !== pin2) return setErr("الرقمين مش زي بعض");
     setBusy(true); setErr("");
-    try { await connectSync(pass, !ready); onDone(); } catch (x) { setErr(String(x.message || x)); setBusy(false); }
+    try { if (change) await call(getCfg(), "changePin", { pin }); else await connectSync(pin, !ready); onDone(); }
+    catch (x) { setErr(String(x.message || x)); setPin(""); setPin2(""); setBusy(false); }
   }
-  const inp = { width: "100%", padding: "10px 12px", borderRadius: 10, background: "rgba(255,255,255,0.07)", border: "1px solid rgba(255,255,255,0.2)", color: "#fff", fontSize: 15, marginBottom: 10, fontFamily: "inherit" };
+  const off = busy || pin.length < 6 || (!ready && pin2.length < 6);
   return (
     <form onSubmit={submit} style={cardStyle}>
-      <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 8 }}>{ready === false ? "☁️ اختار كلمة سر للحفظ على Google" : "☁️ اكتب كلمة السر عشان بياناتك ترجع"}</div>
-      <div style={{ fontSize: 12, color: "rgba(255,255,255,0.55)", lineHeight: 1.8, marginBottom: 12 }}>{ready === false ? "احفظها في مكان أمين. لو ضاعت، النسخة اللي على Google مش هتتفتح." : "بياناتك محفوظة على Google، وهتظهر أول ما تكتبها."}</div>
+      <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 8 }}>{change ? "غيّر الـ PIN" : ready === false ? "☁️ اختار PIN من 6 أرقام" : "☁️ اكتب الـ PIN عشان بياناتك ترجع"}</div>
+      <div style={{ fontSize: 12, color: "rgba(255,255,255,0.55)", lineHeight: 1.8, marginBottom: 12 }}>{change ? "الأجهزة المتوصلة هتفضل شغالة." : ready === false ? "هتكتبه مرة واحدة على كل جهاز." : "بياناتك محفوظة على Google."}</div>
       {ready !== null && <>
-        <input type="password" aria-label="كلمة السر" placeholder="كلمة السر" autoComplete={ready ? "current-password" : "new-password"} value={pass} onChange={e => setPass(e.target.value)} style={inp} />
-        {!ready && <input type="password" aria-label="كلمة السر تاني" placeholder="كلمة السر تاني" autoComplete="new-password" value={pass2} onChange={e => setPass2(e.target.value)} style={inp} />}
-        <button disabled={busy || !pass} style={{ ...bigBtn, opacity: busy || !pass ? 0.5 : 1 }}>{busy ? "ثواني..." : ready ? "رجّع بياناتي" : "ابدأ الحفظ"}</button>
+        <PinInput label="PIN" value={pin} onChange={setPin} />
+        {!ready && <PinInput label="الـ PIN تاني" value={pin2} onChange={setPin2} />}
+        <button disabled={off} style={{ ...bigBtn, opacity: off ? 0.5 : 1 }}>{busy ? "ثواني..." : change ? "احفظ الـ PIN" : ready ? "رجّع بياناتي" : "ابدأ الحفظ"}</button>
       </>}
       {ready === null && !err && <div style={{ fontSize: 13 }}>ثواني...</div>}
       {err && <div role="alert" style={{ color: "#FF6B6B", fontSize: 13, marginTop: 10 }}>{err}</div>}
@@ -237,7 +244,7 @@ function ConnectForm({ onDone }) {
 
 function SyncPage({ onClose, showToast }) {
   const s = useSync();
-  const [list, setList] = useState(null), [err, setErr] = useState(""), [ask, setAsk] = useState(null);
+  const [list, setList] = useState(null), [pinOpen, setPinOpen] = useState(false), [err, setErr] = useState(""), [ask, setAsk] = useState(null);
   const connected = !!getCfg();
   async function load() { setErr(""); try { setList((await call(getCfg(), "backups")).list.filter(b => isSyncKey(b.key)).reverse()); } catch (e) { setErr(String(e.message || e)); } }
   async function restore(b) {
@@ -269,6 +276,8 @@ function SyncPage({ onClose, showToast }) {
           </div>)}
           {err && <div role="alert" style={{ color: "#FF6B6B", fontSize: 13, marginTop: 8 }}>{err}</div>}
         </div>
+        {pinOpen ? <ConnectForm change onDone={() => { setPinOpen(false); showToast("✅ الـ PIN اتغيّر"); }} />
+          : <button onClick={() => setPinOpen(true)} style={{ ...smallBtn, display: "block", margin: "0 auto" }}>غيّر الـ PIN</button>}
       </>}
     </div>
   );
